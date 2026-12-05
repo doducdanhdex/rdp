@@ -169,7 +169,7 @@ jobs:
     timeout-minutes: 345       # chốt chặn cuối cùng (GitHub giới hạn 360)
     permissions:
       contents: read           # checkout code
-      # id-token: write        # CHỈ bỏ comment nếu dùng Tailscale cách (B) OIDC
+      id-token: write        # CHỈ bỏ comment nếu dùng Tailscale cách (B) OIDC
     defaults:
       run:
         shell: pwsh
