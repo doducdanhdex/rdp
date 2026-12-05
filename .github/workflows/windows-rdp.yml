@@ -1,0 +1,816 @@
+# ==============================================================================
+#  Windows Dev RDP qua Tailscale
+#  Đặt file tại: .github/workflows/windows-rdp.yml  (trên nhánh mặc định)
+# ==============================================================================
+#  ⚠️ ĐỌC TRƯỚC
+#  Điều khoản GitHub chỉ cho dùng runner để phát triển / test / build / deploy
+#  project của CHÍNH repo này, và chỉ 1 người truy cập. Dùng làm VPS cá nhân
+#  (chơi game, host server, treo tool, đào coin...) có thể bị KHOÁ TÀI KHOẢN.
+#
+#  --- SECRETS (Settings > Secrets and variables > Actions) ---------------------
+#  Bắt buộc:
+#    RDP_PASSWORD     >= 12 ký tự, có ít nhất 3/4 loại: hoa, thường, số, đặc biệt
+#  Tailscale, chọn 1 trong 3 cách:
+#    (A) OAuth client : TS_OAUTH_CLIENT_ID + TS_OAUTH_SECRET   (dễ nhất)
+#    (B) OIDC         : TS_OAUTH_CLIENT_ID + TS_AUDIENCE       (an toàn nhất)
+#    (C) Auth key     : TS_AUTHKEY  (reusable + ephemeral + có tag; sẽ hết hạn)
+#  Tuỳ chọn:
+#    DISCORD_WEBHOOK  nhắn vào Discord khi máy sẵn sàng
+#  Variable tuỳ chọn:
+#    ALLOWED_USER     username GitHub được phép chạy (mặc định: chủ repo;
+#                     repo thuộc organization thì BẮT BUỘC đặt)
+#
+#  Cách (B): bỏ comment dòng "id-token: write" ở phần permissions bên dưới.
+#  Issuer là GitHub Actions, Subject:
+#    repo:<owner>/<repo>:ref:refs/heads/main
+#  Repo tạo / đổi tên / chuyển chủ sau 15/07/2026 dùng dạng:
+#    repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:refs/heads/main
+#
+#  --- NÊN DÙNG REPO PRIVATE ----------------------------------------------------
+#  Private: máy 2 vCPU / 8 GB; gói Free có $12/tháng, Windows $0.010/phút
+#           (khoảng 20 giờ/tháng).
+#  Public : máy 4 vCPU / 16 GB, miễn phí, nhưng log và artifact người khác xem được.
+#
+#  --- TAILSCALE (admin console) ------------------------------------------------
+#  1) Access controls:
+#       "tagOwners": { "tag:ci": ["autogroup:admin"] },
+#       "grants": [
+#         {"src": ["autogroup:member"], "dst": ["tag:ci"], "ip": ["tcp:3389", "udp:3389"]},
+#         {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}
+#       ]
+#     Dùng extra_ports (vd 3000) thì thêm "tcp:3000" vào "ip" của luật đầu.
+#     Muốn khoá chặt thì phải bỏ luật mặc định "cho tất cả" (src * -> dst *),
+#     để runner không truy cập ngược được vào máy của bạn.
+#     Đang có luật khác thì giữ lại, đừng ghi đè hết.
+#     Tailnet nhiều người: ở luật đầu, thay autogroup:member bằng email của bạn.
+#  2) Trust credentials: tạo OAuth client (hoặc OpenID Connect), quyền
+#     "Auth Keys: Write", gắn tag:ci.
+#
+#  --- CÁCH DÙNG ----------------------------------------------------------------
+#  1) Máy của bạn cài Tailscale và đăng nhập cùng tailnet.
+#  2) Tab Actions > Windows Dev RDP > Run workflow. Lần đầu chọn 15 phút để thử.
+#  3) Tải connect-1.rdp ở trang Summary của lần chạy (số = lần chạy lại), hoặc
+#     mở bước "Phiên đang chạy" để lấy IP.
+#     Nên dùng file này: nó không đưa thẻ thông minh, passkey, camera, mic, USB
+#     của máy bạn sang máy RDP (gõ IP tay vào Remote Desktop thì không chắc).
+#  4) Windows cảnh báo "Unknown remote connection": kiểm tra đúng IP, tick
+#     Clipboard (mặc định bị tắt) rồi mới kết nối.
+#     Cảnh báo chứng chỉ: so "Thumbprint" với vân tay SHA1 ở trang Summary.
+#  5) Tắt sớm: chạy Tat-may.cmd trên Desktop, hoặc Cancel workflow.
+#     Gõ sai mật khẩu 5 lần sẽ bị khoá 15 phút.
+#
+#  --- TUỲ BIẾN -----------------------------------------------------------------
+#  tools        tên package Chocolatey, cách nhau bằng dấu cách hoặc phẩy.
+#  setup_script script .ps1 trong repo (vd .github/rdp/setup.ps1), chạy quyền
+#               admin trước khi mở RDP. Script lỗi thì phiên vẫn mở.
+#  extra_ports  cổng TCP mở thêm cho tailnet, để xem web đang dev trên runner từ
+#               máy bạn (server phải nghe 0.0.0.0, không chỉ localhost).
+#
+#  --- RỦI RO CÒN LẠI (workflow không tự khắc phục được) ------------------------
+#  - Ai có quyền write vào repo đều sửa được workflow và lấy được secrets.
+#  - User RDP là admin thì đọc được secrets của job đang chạy. admin_user=false
+#    giảm rủi ro nhưng không phải rào chắn tuyệt đối. Chỉ cài phần mềm tin cậy.
+#  - Rule firewall trên máy chỉ là lớp phụ (admin gỡ được). Khoá chắc bằng ACL.
+#  - Đặt RDP_PASSWORD ngẫu nhiên, dài, không dùng lại ở nơi khác.
+# ==============================================================================
+
+name: Windows Dev RDP
+run-name: "Dev RDP · ${{ inputs.runner }} · ${{ inputs.duration_minutes }} phút · ${{ github.triggering_actor }}"
+
+on:
+  workflow_dispatch:   # chỉ chạy khi bấm tay
+    inputs:
+      username:
+        description: "Tên đăng nhập RDP"
+        type: string
+        default: devuser
+      duration_minutes:
+        description: "Tự tắt sau (phút): 300 = 5 tiếng, 15 = chạy thử"
+        type: choice
+        default: "300"
+        options: ["15", "30", "60", "120", "180", "240", "300"]
+      idle_minutes:
+        description: "Tắt sớm nếu không ai kết nối (phút), 0 = không"
+        type: choice
+        default: "0"
+        options: ["0", "15", "30", "60"]
+      runner:
+        description: "Windows (latest = Windows Server mới nhất)"
+        type: choice
+        default: windows-latest
+        options: [windows-latest, windows-2025, windows-2022]
+      custom_runner:
+        description: "Label larger runner (Team/Enterprise), bỏ trống nếu không có"
+        type: string
+        default: ""
+      hostname:
+        description: "Tên máy trên Tailscale"
+        type: string
+        default: gh-rdp
+      tailscale_tags:
+        description: "Tag Tailscale"
+        type: string
+        default: "tag:ci"
+      timezone:
+        description: "Múi giờ Windows"
+        type: string
+        default: "SE Asia Standard Time"
+      admin_user:
+        description: "User có quyền Administrator"
+        type: boolean
+        default: true
+      checkout_repo:
+        description: "Copy code của repo vào C:\\Work\\project"
+        type: boolean
+        default: true
+      tools:
+        description: "Cài thêm bằng Chocolatey (vd: vscode notepadplusplus)"
+        type: string
+        default: ""
+      setup_script:
+        description: "Script .ps1 trong repo chạy lúc khởi tạo (vd: .github/rdp/setup.ps1)"
+        type: string
+        default: ""
+      extra_ports:
+        description: "Cổng TCP mở thêm cho tailnet (vd: 3000,8080)"
+        type: string
+        default: ""
+      clipboard:
+        description: "Cho copy/paste giữa máy bạn và RDP"
+        type: boolean
+        default: true
+      drive_redirect:
+        description: "Cho máy RDP thấy ổ đĩa máy bạn (kém an toàn)"
+        type: boolean
+        default: false
+      isolate_tailnet:
+        description: "Cách ly: máy RDP không tự kết nối được vào máy khác trong tailnet"
+        type: boolean
+        default: true
+      defender:
+        description: "Bật Windows Defender (an toàn hơn, build chậm hơn)"
+        type: boolean
+        default: true
+      save_files:
+        description: "Khi tắt, lưu C:\\Work\\save thành artifact (3 ngày, bỏ qua file ẩn)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: windows-dev-rdp      # mỗi lúc chỉ 1 phiên
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    name: RDP session
+    runs-on: ${{ inputs.custom_runner || inputs.runner }}
+    timeout-minutes: 345       # chốt chặn cuối cùng (GitHub giới hạn 360)
+    permissions:
+      contents: read           # checkout code
+      # id-token: write        # CHỈ bỏ comment nếu dùng Tailscale cách (B) OIDC
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RDP_USER: ${{ inputs.username }}
+
+    steps:
+      - name: Kiểm tra cấu hình
+        timeout-minutes: 5
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          HAS_TS: ${{ (secrets.TS_OAUTH_CLIENT_ID != '' && (secrets.TS_OAUTH_SECRET != '' || secrets.TS_AUDIENCE != '')) || secrets.TS_AUTHKEY != '' }}
+          ACTOR: ${{ github.triggering_actor }}
+          ALLOWED: ${{ vars.ALLOWED_USER || github.repository_owner }}
+          TS_HOST: ${{ inputs.hostname }}
+          TS_TAGS: ${{ inputs.tailscale_tags }}
+          TOOLS: ${{ inputs.tools }}
+          CHECKOUT: ${{ inputs.checkout_repo }}
+          SETUP_SCRIPT: ${{ inputs.setup_script }}
+          EXTRA_PORTS: ${{ inputs.extra_ports }}
+          TZ_ID: ${{ inputs.timezone }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          SAVE_FILES: ${{ inputs.save_files }}
+          HOST_KIND: ${{ runner.environment }}
+          HALF_OAUTH: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET == '' && secrets.TS_AUDIENCE == '' }}
+          USE_OIDC: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET == '' && secrets.TS_AUDIENCE != '' }}
+        run: |
+          "JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $errors = @()
+          $u = $env:RDP_USER
+          $p = $env:RDP_PASSWORD
+
+          if ($env:ACTOR -ne $env:ALLOWED) { $errors += "Chỉ '$env:ALLOWED' được chạy (đổi bằng variable ALLOWED_USER)." }
+
+          if ($u -notmatch '^[A-Za-z][A-Za-z0-9_-]{2,19}$') {
+            $errors += 'Username: 3-20 ký tự, bắt đầu bằng chữ, chỉ gồm chữ, số, _ hoặc -.'
+          } else {
+            net user $u *> $null
+            if ($LASTEXITCODE -eq 0) { $errors += "User '$u' đã tồn tại trên máy, hãy chọn tên khác." }
+            $global:LASTEXITCODE = 0
+          }
+
+          if (-not $p) {
+            $errors += 'Thiếu secret RDP_PASSWORD.'
+          } else {
+            $kinds = @('[a-z]', '[A-Z]', '\d', '[^A-Za-z0-9]' | Where-Object { $p -cmatch $_ }).Count
+            if ($p.Length -lt 12 -or $kinds -lt 3) { $errors += 'RDP_PASSWORD phải >= 12 ký tự và có ít nhất 3/4 loại (hoa, thường, số, đặc biệt).' }
+            if ($u -and $p.ToLower().Contains($u.ToLower())) { $errors += 'RDP_PASSWORD không được chứa username.' }
+          }
+
+          if ($env:HAS_TS -ne 'true') { $errors += 'Thiếu secret Tailscale (xem hướng dẫn đầu file).' }
+          if ($env:HALF_OAUTH -eq 'true') { $errors += 'Có TS_OAUTH_CLIENT_ID nhưng thiếu TS_OAUTH_SECRET / TS_AUDIENCE (muốn dùng TS_AUTHKEY thì xoá TS_OAUTH_CLIENT_ID).' }
+          if ($env:USE_OIDC -eq 'true' -and -not $env:ACTIONS_ID_TOKEN_REQUEST_URL) { $errors += 'Dùng OIDC thì phải bỏ comment dòng "id-token: write" trong file workflow.' }
+          if ($env:HOST_KIND -eq 'self-hosted') { $errors += 'Không chạy trên self-hosted runner: workflow này sửa firewall và tạo user trên máy.' }
+          if ($env:TS_HOST -notmatch '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$') { $errors += 'hostname không hợp lệ.' }
+          if ($env:TS_TAGS -notmatch '^tag:[A-Za-z0-9-]+(,tag:[A-Za-z0-9-]+)*$') { $errors += 'tailscale_tags không hợp lệ (vd: tag:ci).' }
+
+          $bad = $env:TOOLS -split '[,\s]+' | Where-Object { $_ -and $_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$' }
+          if ($bad) { $errors += "Tên package không hợp lệ: $bad" }
+
+          if ($env:SETUP_SCRIPT) {
+            if ($env:SETUP_SCRIPT -notmatch '^(?![\\/])[A-Za-z0-9._ \\/-]+\.ps1$' -or $env:SETUP_SCRIPT -match '(^|[\\/])\.\.([\\/]|$)') {
+              $errors += 'setup_script phải là đường dẫn tương đối tới file .ps1 trong repo (vd: .github/rdp/setup.ps1).'
+            }
+            if ($env:CHECKOUT -ne 'true') { $errors += 'setup_script cần bật checkout_repo.' }
+          }
+
+          foreach ($port in ($env:EXTRA_PORTS -split '[,\s]+' | Where-Object { $_ })) {
+            if ($port -notmatch '^[1-9]\d{0,4}$' -or [int]$port -gt 65535) { $errors += "extra_ports: cổng không hợp lệ: $port" }
+            elseif ([int]$port -in 135, 139, 445, 3389, 5985, 5986) { $errors += "extra_ports: không được mở cổng hệ thống $port" }
+          }
+
+          if (-not (Get-TimeZone -ListAvailable | Where-Object Id -eq $env:TZ_ID)) { $errors += "Múi giờ không tồn tại: $env:TZ_ID" }
+
+          if ($env:REPO_PRIVATE -ne 'true') {
+            if ($env:SAVE_FILES -eq 'true') { $errors += 'save_files chỉ dùng được với repo private (artifact của repo public người khác cũng tải được).' }
+            Write-Host '::warning::Repo public: log và artifact (IP Tailscale, username) người khác xem được. Nên dùng repo private.'
+          }
+
+          if ($errors) {
+            $errors | ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
+          "CONFIG_OK=1" >> $env:GITHUB_ENV
+          Write-Host 'Cấu hình hợp lệ.'
+
+      - name: Hardening (RDP + firewall)
+        timeout-minutes: 10
+        env:
+          CLIPBOARD: ${{ inputs.clipboard }}
+          DRIVE: ${{ inputs.drive_redirect }}
+          EXTRA_PORTS: ${{ inputs.extra_ports }}
+        run: |
+          function Set-Dword($Path, $Name, $Value) {
+            if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+            New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType DWord -Force | Out-Null
+          }
+          $ts  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $tcp = "$ts\WinStations\RDP-Tcp"
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+
+          Set-Dword $ts  fDenyTSConnections 1      # đóng RDP tới khi mọi thứ sẵn sàng
+          Set-Dword $tcp UserAuthentication 1      # bắt buộc NLA
+          Set-Dword $tcp SecurityLayer 2           # TLS
+          Set-Dword $tcp MinEncryptionLevel 3      # mã hoá mức High
+          Set-Dword $ts  fSingleSessionPerUser 1
+          Set-Dword $pol fDisableClip ([int]($env:CLIPBOARD -ne 'true'))
+          Set-Dword $pol fDisableCdm  ([int]($env:DRIVE -ne 'true'))
+          Set-Dword $pol fDisableCpm 1             # máy in
+          Set-Dword $pol fDisableLPT 1             # cổng LPT
+          Set-Dword $pol fDisableCcm 1             # cổng COM
+          Set-Dword $pol fDisablePNPRedir 1        # thiết bị cắm ngoài (Plug and Play)
+          Set-Dword $pol fDisableCameraRedir 1     # camera
+          Set-Dword $pol fDisableAudioCapture 1    # micro
+          Set-Dword $pol fDisableLocationRedir 1   # vị trí
+          Set-Dword $pol fDisableWebAuthn 1        # passkey / Windows Hello
+          Set-Dword $pol fEnableSmartCard 0        # thẻ thông minh
+          Set-Dword 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' LmCompatibilityLevel 5   # chỉ NTLMv2
+
+          # Chống dò mật khẩu + ghi log đăng nhập
+          net accounts /lockoutthreshold:5 /lockoutwindow:15 /lockoutduration:15 | Out-Null
+          if ($LASTEXITCODE) { Write-Host '::warning::Không đặt được chính sách khoá tài khoản.' }
+          auditpol /set /subcategory:"Logon" /success:enable /failure:enable | Out-Null
+          if ($LASTEXITCODE) { Write-Host '::warning::Không bật được audit log đăng nhập.' }
+          $global:LASTEXITCODE = 0
+
+          # Chặn kết nối vào; cổng 3389 chỉ mở cho dải IP Tailscale
+          Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -NotifyOnListen False
+          $off = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { "$($_.Enabled)" -ne 'True' })
+          if ($off) { throw "Windows Firewall vẫn tắt ở profile: $($off.Name -join ', '). Dừng để đảm bảo an toàn." }
+          Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -contains '3389' } |
+            Get-NetFirewallRule | Where-Object Direction -eq 'Inbound' | Disable-NetFirewallRule
+          $tailnet = '100.64.0.0/10', 'fd7a:115c:a1e0::/48'
+          foreach ($proto in 'TCP', 'UDP') {
+            New-NetFirewallRule -DisplayName "RDP-Tailscale-$proto" -Direction Inbound -Action Allow `
+              -Protocol $proto -LocalPort 3389 -RemoteAddress $tailnet | Out-Null
+            # Rule Block thắng mọi rule Allow khác: chặn hẳn 3389 từ nguồn ngoài tailnet
+            New-NetFirewallRule -DisplayName "RDP-Block-Other-$proto" -Direction Inbound -Action Block `
+              -Protocol $proto -LocalPort 3389 -RemoteAddress '1.0.0.0-100.63.255.255', '100.128.0.0-223.255.255.255', '2000::/3', 'fe80::/10' | Out-Null
+          }
+          # RPC / SMB / WinRM của runner: chặn từ mọi nguồn
+          New-NetFirewallRule -DisplayName 'Block-Mgmt-In' -Direction Inbound -Action Block -Protocol TCP `
+            -LocalPort 135, 139, 445, 5985, 5986 | Out-Null
+
+          # Từ tailnet chỉ vào được 3389 và extra_ports; mọi cổng TCP/UDP khác bị chặn
+          # (kể cả SQL, Docker, IIS... có sẵn trên runner)
+          $extra = @($env:EXTRA_PORTS -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+          $blockTcp = @()
+          $next = 1
+          foreach ($port in (@(3389) + $extra | Sort-Object -Unique)) {
+            if ($port - 1 -gt $next) { $blockTcp += "$next-$($port - 1)" }
+            elseif ($port - 1 -eq $next) { $blockTcp += "$next" }
+            $next = $port + 1
+          }
+          if ($next -lt 65535) { $blockTcp += "$next-65535" }
+          elseif ($next -eq 65535) { $blockTcp += '65535' }
+          New-NetFirewallRule -DisplayName 'Tailnet-Block-TCP' -Direction Inbound -Action Block -Protocol TCP `
+            -LocalPort $blockTcp -RemoteAddress $tailnet | Out-Null
+          New-NetFirewallRule -DisplayName 'Tailnet-Block-UDP' -Direction Inbound -Action Block -Protocol UDP `
+            -LocalPort '1-3388', '3390-65535' -RemoteAddress $tailnet | Out-Null
+          if ($extra) {
+            New-NetFirewallRule -DisplayName 'Tailnet-Extra-Ports' -Direction Inbound -Action Allow -Protocol TCP `
+              -LocalPort $extra -RemoteAddress $tailnet | Out-Null
+          }
+
+      # Windows PowerShell 5.1 quản lý user trực tiếp, không qua lớp tương thích của pwsh.
+      # Script của bước này PHẢI chỉ dùng ký tự ASCII (5.1 đọc sai tiếng Việt có dấu).
+      - name: Tạo user RDP
+        shell: powershell
+        timeout-minutes: 5
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          IS_ADMIN: ${{ inputs.admin_user }}
+        run: |
+          $secure = New-Object System.Security.SecureString
+          foreach ($c in $env:RDP_PASSWORD.ToCharArray()) { $secure.AppendChar($c) }
+          New-LocalUser -Name $env:RDP_USER -Password $secure -PasswordNeverExpires -AccountNeverExpires -Description 'Temporary dev session' | Out-Null
+          'RDP_CREATED=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $groups = @('Remote Desktop Users')
+          if ($env:IS_ADMIN -eq 'true') { $groups += 'Administrators' }
+          foreach ($g in $groups) {
+            net localgroup $g $env:RDP_USER /add | Out-Null
+            if ($LASTEXITCODE) { throw "Khong them duoc user vao nhom $g" }
+          }
+
+          New-Item -ItemType Directory -Force -Path C:\Work\save | Out-Null
+          icacls C:\Work /grant "$($env:RDP_USER):(OI)(CI)M" /Q | Out-Null
+          if ($LASTEXITCODE) { throw 'Khong cap duoc quyen cho C:\Work' }
+
+          Set-Content -Path "$env:PUBLIC\Desktop\Tat-may.cmd" -Encoding ascii -Value @(
+            '@echo off'
+            'type nul > C:\Work\STOP'
+            'echo Da gui lenh tat may. Phien se ket thuc trong khoang 20 giay.'
+            'timeout /t 5'
+          )
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:PUBLIC\Desktop\Work.lnk")
+          $link.TargetPath = 'C:\Work'
+          $link.Save()
+
+      - name: Checkout code
+        if: inputs.checkout_repo
+        timeout-minutes: 20
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # không để token GitHub lại trên máy
+          fetch-depth: 0
+
+      - name: Đưa code vào C:\Work\project
+        if: inputs.checkout_repo
+        timeout-minutes: 15
+        run: |
+          # /R /W: mặc định robocopy thử lại cả triệu lần khi file bị khoá
+          robocopy $env:GITHUB_WORKSPACE C:\Work\project /E /XJ /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy lỗi: $LASTEXITCODE" }
+          git config --system --add safe.directory 'C:/Work/project'
+          $global:LASTEXITCODE = 0
+
+      - name: Tối ưu Windows
+        timeout-minutes: 10
+        env:
+          TZ_ID: ${{ inputs.timezone }}
+          DEFENDER: ${{ inputs.defender }}
+        run: |
+          function Set-Dword($Path, $Name, $Value) {
+            if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+            New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType DWord -Force | Out-Null
+          }
+          Set-TimeZone -Id $env:TZ_ID
+          powercfg /setactive SCHEME_MIN          # High performance
+          Get-ScheduledTask -TaskName ServerManager -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
+          $netPopup = 'HKLM:\SYSTEM\CurrentControlSet\Control\Network\NewNetworkWindowOff'
+          if (-not (Test-Path $netPopup)) { New-Item -Path $netPopup -Force | Out-Null }
+          Set-Dword 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' EnableFirstLogonAnimation 0
+          Set-Dword 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' HideFirstRunExperience 1
+
+          # Tắt dịch vụ nền không cần cho máy tạm, nhường CPU/RAM cho bạn
+          foreach ($name in 'WSearch', 'SysMain', 'DiagTrack') {
+            try {
+              if (Get-Service $name -ErrorAction SilentlyContinue) {
+                Stop-Service $name -Force
+                Set-Service $name -StartupType Disabled
+              }
+            } catch { Write-Host "Bỏ qua dịch vụ ${name}: $($_.Exception.Message)" }
+          }
+
+          if ($env:DEFENDER -eq 'true') {
+            try {
+              Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false `
+                -DisableScriptScanning $false -DisableArchiveScanning $false -PUAProtection Enabled
+              $exclusions = (Get-MpPreference).ExclusionPath
+              if ($exclusions) { Remove-MpPreference -ExclusionPath $exclusions }
+              if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { Write-Host 'Defender real-time: bật' }
+              else { Write-Host '::warning::Defender real-time chưa bật được.' }
+            } catch {
+              Write-Host "::warning::Không bật được Defender: $_"
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Cài công cụ
+        if: inputs.tools != ''
+        continue-on-error: true     # cài lỗi hoặc quá lâu vẫn mở RDP
+        timeout-minutes: 45
+        env:
+          TOOLS: ${{ inputs.tools }}
+        run: |
+          $failed = @()
+          foreach ($pkg in ($env:TOOLS -split '[,\s]+' | Where-Object { $_ })) {
+            foreach ($attempt in 1, 2) {
+              choco install $pkg -y --no-progress
+              $ok = $LASTEXITCODE -in 0, 1641, 3010
+              if ($ok) { break }
+              if ($attempt -eq 1) { Start-Sleep -Seconds 15 }
+            }
+            if (-not $ok) { $failed += $pkg }
+          }
+          if ($failed) { Write-Host "::warning::Cài thất bại: $($failed -join ', ')" }
+          $global:LASTEXITCODE = 0
+
+      - name: Chạy script thiết lập của repo
+        if: inputs.setup_script != '' && inputs.checkout_repo
+        continue-on-error: true     # script lỗi vẫn mở RDP để bạn vào sửa
+        timeout-minutes: 30
+        env:
+          SETUP_SCRIPT: ${{ inputs.setup_script }}
+        run: |
+          $path = Join-Path C:\Work\project $env:SETUP_SCRIPT
+          if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Không thấy file trong repo: $env:SETUP_SCRIPT" }
+          Set-Location C:\Work\project
+          & $path
+
+      - name: Kết nối Tailscale
+        timeout-minutes: 15
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          audience: ${{ secrets.TS_OAUTH_SECRET == '' && secrets.TS_AUDIENCE || '' }}
+          authkey: ${{ secrets.TS_OAUTH_CLIENT_ID == '' && secrets.TS_AUTHKEY || '' }}
+          tags: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && inputs.tailscale_tags || '' }}
+          hostname: ${{ inputs.hostname }}
+          use-cache: 'false'      # luôn tải mới, không dùng cache của Actions
+          # --unattended: giữ kết nối khi user RDP đăng nhập / đăng xuất
+          args: --unattended --accept-dns=${{ !inputs.isolate_tailnet }} --accept-routes=${{ !inputs.isolate_tailnet }}
+
+      - name: Mở RDP
+        timeout-minutes: 10
+        env:
+          DURATION: ${{ inputs.duration_minutes }}
+          CLIPBOARD: ${{ inputs.clipboard }}
+          DRIVE: ${{ inputs.drive_redirect }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          ISOLATE: ${{ inputs.isolate_tailnet }}
+          EXTRA_PORTS: ${{ inputs.extra_ports }}
+        run: |
+          $tsDir = "$env:ProgramFiles\Tailscale"
+          $tsExe = (Get-Command tailscale -ErrorAction SilentlyContinue).Source
+          if (-not $tsExe) { $tsExe = "$tsDir\tailscale.exe" }
+
+          # Chỉ mở RDP khi Tailscale đã chạy thật (chờ tối đa khoảng 1 phút)
+          foreach ($i in 1..30) {
+            $status = & $tsExe status --json 2>$null | ConvertFrom-Json
+            $ip = @($status.Self.TailscaleIPs) -match '^100\.' | Select-Object -First 1
+            if ($status.BackendState -eq 'Running' -and $ip) { break }
+            Start-Sleep -Seconds 2
+          }
+          if ($status.BackendState -ne 'Running' -or -not $ip) { throw "Tailscale chưa sẵn sàng (trạng thái: $($status.BackendState))." }
+          $dns = "$($status.Self.DNSName)".TrimEnd('.')
+
+          # Công cụ / script ở trên có thể đã đổi firewall: áp lại rồi mới mở RDP
+          Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -NotifyOnListen False
+          if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { "$($_.Enabled)" -ne 'True' }).Count) {
+            throw 'Windows Firewall không bật được, không mở RDP.'
+          }
+          Enable-NetFirewallRule -DisplayName 'RDP-Tailscale-*', 'RDP-Block-Other-*', 'Block-Mgmt-In', 'Tailnet-*'
+
+          # Cho phép kết nối trực tiếp (P2P) để RDP đỡ lag
+          New-NetFirewallRule -DisplayName 'Tailscale-P2P' -Direction Inbound -Action Allow -Protocol UDP -Program "$tsDir\tailscaled.exe" | Out-Null
+
+          # Cách ly: runner không được TỰ KHỞI TẠO kết nối tới địa chỉ trong tailnet.
+          # Phiên RDP từ máy bạn đi vào vẫn trả lời bình thường.
+          if ($env:ISOLATE -eq 'true') {
+            New-NetFirewallRule -DisplayName 'Isolate-Tailnet-Out' -Direction Outbound -Action Block `
+              -RemoteAddress '100.64.0.0/10', 'fd7a:115c:a1e0::/48' | Out-Null
+          }
+
+          # Giữ runner và Tailscale đủ CPU khi bạn build nặng, hạn chế rớt phiên
+          Get-Process -Name Runner.Listener, Runner.Worker, tailscaled -ErrorAction SilentlyContinue |
+            ForEach-Object { try { $_.PriorityClass = 'AboveNormal' } catch {} }
+
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-Service TermService -StartupType Automatic
+          try { Restart-Service TermService -Force }
+          catch {
+            Write-Host "::warning::Không restart được TermService: $_"
+            Start-Service TermService
+          }
+
+          $ready = $false
+          foreach ($i in 1..30) {
+            if (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) { throw 'RDP không lắng nghe cổng 3389.' }
+
+          foreach ($i in 1..10) {
+            $cert = (Get-CimInstance -Namespace root/cimv2/terminalservices -ClassName Win32_TSGeneralSetting `
+                      -Filter "TerminalName='RDP-Tcp'" -ErrorAction SilentlyContinue).SSLCertificateSHA1Hash
+            if ($cert) { break }
+            Start-Sleep -Seconds 1
+          }
+
+          $end = (Get-Date).AddMinutes([int]$env:DURATION)
+          # Luôn dừng trước phút 330 của job để còn kịp lưu file và dọn dẹp
+          $hardStop = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START).LocalDateTime.AddMinutes(330)
+          if ($end -gt $hardStop) { $end = $hardStop }
+          $endText = $end.ToString('HH:mm dd/MM/yyyy')
+
+          $web = @($env:EXTRA_PORTS -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { "http://${ip}:$_" }) -join '  '
+          $webText = if ($web) { $web } else { 'không' }
+          $secs = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:JOB_START
+          $setupText = '{0} phút {1} giây' -f [math]::Floor($secs / 60), ($secs % 60)
+
+          "TS_IP=$ip"                         >> $env:GITHUB_ENV
+          "TS_DNS=$dns"                       >> $env:GITHUB_ENV
+          "TS_EXE=$tsExe"                     >> $env:GITHUB_ENV
+          "RDP_CERT=$cert"                    >> $env:GITHUB_ENV
+          "WEB_URLS=$web"                     >> $env:GITHUB_ENV
+          "SESSION_END=$($end.ToString('o'))" >> $env:GITHUB_ENV
+
+          $summary = @"
+          ## Thông tin phiên RDP
+
+          | Mục | Giá trị |
+          |---|---|
+          | Địa chỉ | ``$ip`` hoặc ``$dns`` |
+          | User | ``.\$env:RDP_USER`` |
+          | Mật khẩu | secret ``RDP_PASSWORD`` |
+          | Vân tay chứng chỉ (SHA1) | ``$cert`` |
+          | Tự tắt lúc | $endText |
+          | Cổng mở thêm | $webText |
+          | Thời gian khởi tạo | $setupText |
+          "@
+          $summary >> $env:GITHUB_STEP_SUMMARY
+
+          $drives = if ($env:DRIVE -eq 'true') { '*' } else { '' }
+          Set-Content -Path "$env:RUNNER_TEMP\connect-$env:GITHUB_RUN_ATTEMPT.rdp" -Encoding ascii -Value @(
+            "full address:s:$ip"
+            "username:s:.\$env:RDP_USER"
+            'prompt for credentials:i:1'
+            'enablecredsspsupport:i:1'
+            'authentication level:i:2'
+            "redirectclipboard:i:$([int]($env:CLIPBOARD -eq 'true'))"
+            "drivestoredirect:s:$drives"
+            # Không đưa thiết bị và khoá bảo mật của máy bạn sang máy RDP
+            'redirectsmartcards:i:0'
+            'redirectwebauthn:i:0'
+            'redirectprinters:i:0'
+            'redirectcomports:i:0'
+            'redirectposdevices:i:0'
+            'redirectlocation:i:0'
+            'audiocapturemode:i:0'
+            'camerastoredirect:s:'
+            'devicestoredirect:s:'
+            'usbdevicestoredirect:s:'
+            # Hiển thị mượt
+            'screen mode id:i:2'
+            'dynamic resolution:i:1'
+            'session bpp:i:32'
+            'allow font smoothing:i:1'
+            'disable wallpaper:i:1'
+            'disable menu anims:i:1'
+            'disable full window drag:i:1'
+            'compression:i:1'
+            'networkautodetect:i:1'
+            'bandwidthautodetect:i:1'
+            'autoreconnection enabled:i:1'
+          )
+
+          if ($env:DISCORD_WEBHOOK) {
+            try {
+              $body = @{
+                content          = "RDP sẵn sàng: ``$ip`` | user ``.\$env:RDP_USER`` | cert ``$cert`` | tự tắt lúc $endText"
+                allowed_mentions = @{ parse = @() }
+              } | ConvertTo-Json -Depth 4
+              Invoke-RestMethod -Method Post -Uri $env:DISCORD_WEBHOOK -ContentType 'application/json; charset=utf-8' -Body $body -TimeoutSec 20 | Out-Null
+            } catch {
+              Write-Host '::warning::Gửi Discord thất bại.'
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Tạo file connect.rdp để tải về
+        continue-on-error: true   # lỗi upload không làm hỏng phiên
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}\connect-${{ github.run_attempt }}.rdp
+          archive: false          # tải về mở được ngay, khỏi giải nén
+          retention-days: 1
+
+      - name: Phiên đang chạy (mở bước này để xem IP)
+        env:
+          IDLE: ${{ inputs.idle_minutes }}
+        run: |
+          $end      = [datetime]$env:SESSION_END
+          $idle     = [int]$env:IDLE
+          $begin    = Get-Date
+          $lastSeen = $begin
+          $lastLog  = [datetime]::MinValue
+          $warnings = [System.Collections.Generic.List[int]]@(15, 5, 1)
+          $reason   = 'hết giờ'
+          $peers    = ''
+          $tick = 0; $tsBad = 0; $tsRestarts = 0; $errorCount = 0
+          $fwWarned = $false; $diskWarned = $false
+
+          function Send-Popup($Text) {
+            try { msg * /time:60 $Text 2>$null } catch {}
+          }
+
+          Write-Host '============================================================'
+          Write-Host " Địa chỉ  : $env:TS_IP   ($env:TS_DNS)"
+          Write-Host " User     : .\$env:RDP_USER"
+          Write-Host ' Mật khẩu : secret RDP_PASSWORD'
+          Write-Host " Cert SHA1: $env:RDP_CERT"
+          Write-Host " Tự tắt   : $($end.ToString('HH:mm dd/MM/yyyy'))"
+          if ($env:WEB_URLS) { Write-Host " Cổng web : $env:WEB_URLS" }
+          Write-Host ' Mở file .rdp bị cảnh báo: kiểm tra IP, tick Clipboard rồi kết nối.'
+          Write-Host '============================================================'
+
+          while (($now = Get-Date) -lt $end) {
+            # Lỗi lặt vặt khi theo dõi không được phép làm sập phiên đang dùng
+            try {
+              if (Test-Path C:\Work\STOP) { $reason = 'bạn bấm Tat-may'; break }
+
+              $conn = @(Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue)
+              $peersNow = ($conn.RemoteAddress | Sort-Object -Unique) -join ', '
+              if ($peersNow -ne $peers) {
+                if ($peersNow) { Write-Host "$($now.ToString('HH:mm:ss')) | đang kết nối từ: $peersNow" }
+                else { Write-Host "$($now.ToString('HH:mm:ss')) | đã ngắt kết nối" }
+                $peers = $peersNow
+              }
+              if ($conn.Count) {
+                $lastSeen = $now
+              } elseif ($idle -gt 0 -and ($now - $lastSeen).TotalMinutes -ge $idle) {
+                $reason = "không ai kết nối trong $idle phút"; break
+              }
+
+              # Mỗi phút: tự phục hồi dịch vụ và cảnh báo
+              if ($tick % 3 -eq 0) {
+                if ((Get-Service TermService).Status -ne 'Running') {
+                  Write-Host '::warning::TermService bị dừng, đang bật lại.'
+                  Start-Service TermService
+                }
+                $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -ne 'Running') {
+                  Write-Host '::warning::Dịch vụ Tailscale bị dừng, đang bật lại.'
+                  Start-Service Tailscale
+                } else {
+                  $state = (& $env:TS_EXE status --json 2>$null | ConvertFrom-Json).BackendState
+                  if ($state -and $state -ne 'Running') { $tsBad++ } else { $tsBad = 0 }
+                  if ($svc -and $tsBad -ge 3 -and $tsRestarts -lt 3) {
+                    Write-Host "::warning::Tailscale ở trạng thái '$state', đang khởi động lại dịch vụ."
+                    Restart-Service Tailscale -Force
+                    $tsRestarts++; $tsBad = 0
+                  }
+                }
+                if (-not $fwWarned -and @(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { "$($_.Enabled)" -ne 'True' }).Count) {
+                  Write-Host '::warning::Windows Firewall đã bị tắt trong phiên (do bạn hoặc phần mềm vừa cài).'
+                  $fwWarned = $true
+                }
+                $freeGB = (Get-PSDrive C).Free / 1GB
+                if (-not $diskWarned -and $freeGB -lt 5) {
+                  Write-Host ('::warning::Ổ C chỉ còn {0:N1} GB.' -f $freeGB)
+                  Send-Popup ('O C sap day: con {0:N1} GB' -f $freeGB)
+                  $diskWarned = $true
+                }
+              }
+
+              $left = ($end - $now).TotalMinutes
+              if ($warnings.Count -and $left -le $warnings[0]) {
+                Send-Popup "Phien RDP se tat sau $($warnings[0]) phut. Hay luu file!"
+                $warnings.RemoveAt(0)
+              }
+              if (($now - $lastLog).TotalMinutes -ge 10) {
+                Write-Host ('{0} | còn {1:N0} phút | đang kết nối: {2}' -f $env:TS_IP, $left, $conn.Count)
+                $lastLog = $now
+              }
+            } catch {
+              $errorCount++
+              if ($errorCount -le 5) { Write-Host "::warning::Lỗi khi theo dõi (phiên vẫn chạy): $($_.Exception.Message)" }
+            }
+            $tick++
+            Start-Sleep -Seconds 20
+          }
+
+          "`nPhiên kết thúc: $reason." >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Kết thúc: $reason"
+          $global:LASTEXITCODE = 0
+
+      - name: Chẩn đoán khi có lỗi
+        if: failure() && env.CONFIG_OK == '1'
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Show-Section($Title, $Data) {
+            Write-Host "--- $Title ---"
+            Write-Host ("$($Data | Format-Table -AutoSize -Wrap | Out-String)".Trim())
+          }
+          Show-Section 'Dịch vụ' (Get-Service TermService, UmRdpService, Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType)
+          Show-Section 'Cổng 3389' (Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue | Select-Object LocalAddress, State, RemoteAddress)
+          Show-Section 'Firewall' (Get-NetFirewallProfile -PolicyStore ActiveStore | Select-Object Name, Enabled, DefaultInboundAction)
+          Show-Section 'Rule của workflow' (Get-NetFirewallRule -DisplayName 'RDP-*', 'Block-Mgmt-In', 'Tailnet-*', 'Tailscale-P2P', 'Isolate-*' -ErrorAction SilentlyContinue | Select-Object DisplayName, Direction, Action, Enabled)
+
+          # Chỉ in trạng thái, không in danh sách máy trong tailnet
+          Write-Host '--- Tailscale ---'
+          $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $exe) {
+            $status = & $exe status --json 2>$null | ConvertFrom-Json
+            Write-Host "Trạng thái: $($status.BackendState)"
+            foreach ($line in $status.Health) { Write-Host "  $line" }
+          } else { Write-Host 'Chưa cài.' }
+
+          foreach ($log in 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational', 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational') {
+            Show-Section $log (Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2, 3 } -MaxEvents 8 -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, Message)
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Đóng phiên và ghi nhật ký đăng nhập
+        if: always() && env.RDP_CREATED == '1'
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 1
+          $pattern = '^[ >]*' + [regex]::Escape($env:RDP_USER) + '\s'
+          try {
+            quser 2>$null | Where-Object { $_ -match $pattern } | ForEach-Object {
+              if ($_ -match '\s(\d+)\s') { logoff $Matches[1] }
+            }
+          } catch { Write-Host "Không đăng xuất được phiên: $_" }
+
+          $since  = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START).LocalDateTime
+          $logName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+          $logons = @(Get-WinEvent -FilterHashtable @{ LogName = $logName; Id = 21, 25; StartTime = $since } -Oldest -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              $data = ([xml]$_.ToXml()).Event.UserData.EventXML
+              if ($data.Address -and $data.Address -ne 'LOCAL') { '| {0:HH:mm:ss} | {1} | {2} |' -f $_.TimeCreated, $data.User, $data.Address }
+            })
+          $fails = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -ErrorAction SilentlyContinue).Count
+
+          $report = @('', '### Nhật ký đăng nhập RDP', '')
+          if ($logons) { $report += @('| Giờ | User | Từ địa chỉ |', '|---|---|---|') + $logons }
+          else { $report += 'Không ghi nhận lần đăng nhập RDP thành công nào.' }
+          $report += @('', "Số lần đăng nhập thất bại: $fails")
+          $report >> $env:GITHUB_STEP_SUMMARY
+          $report | ForEach-Object { Write-Host $_ }
+
+          net user $env:RDP_USER /delete *> $null
+          Write-Host 'Đã đóng RDP và xoá user. Tailscale tự đăng xuất ở bước post.'
+          $global:LASTEXITCODE = 0
+
+      - name: Chuẩn bị file cần lưu
+        if: always() && inputs.save_files && env.RDP_CREATED == '1'
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # /XJ: không đi theo junction/symlink (tránh lặp vô hạn hoặc gom nhầm file hệ thống)
+          robocopy C:\Work\save "$env:RUNNER_TEMP\save" /E /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { Write-Host '::warning::Một số file trong C:\Work\save không copy được (đang bị khoá?).' }
+          $size = (Get-ChildItem "$env:RUNNER_TEMP\save" -Recurse -File -Force -ErrorAction SilentlyContinue |
+                    Measure-Object Length -Sum -ErrorAction SilentlyContinue).Sum
+          if ($size -gt 400MB) { Write-Host ('::warning::File cần lưu nặng {0:N0} MB, có thể vượt hạn mức artifact của tài khoản.' -f ($size / 1MB)) }
+          $global:LASTEXITCODE = 0
+
+      - name: Lưu file làm việc
+        if: always() && inputs.save_files && env.RDP_CREATED == '1'
+        timeout-minutes: 15
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: save-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\save
+          retention-days: 3
+          if-no-files-found: ignore
