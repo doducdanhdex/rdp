@@ -473,8 +473,10 @@ jobs:
           tags: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && inputs.tailscale_tags || '' }}
           hostname: ${{ inputs.hostname }}
           use-cache: 'false'      # luôn tải mới, không dùng cache của Actions
-          # --unattended: giữ kết nối khi user RDP đăng nhập / đăng xuất
-          args: --unattended --accept-dns=${{ !inputs.isolate_tailnet }} --accept-routes=${{ !inputs.isolate_tailnet }}
+          # Action tự thêm sẵn --unattended (trên Windows) và --accept-routes.
+          # Truyền lại 2 flag này trong args sẽ lỗi "flag provided multiple times".
+          # Cách ly: accept-routes được tắt lại ở bước "Mở RDP" bên dưới.
+          args: --accept-dns=${{ !inputs.isolate_tailnet }}
 
       - name: Mở RDP
         timeout-minutes: 10
@@ -499,6 +501,13 @@ jobs:
           }
           if ($status.BackendState -ne 'Running' -or -not $ip) { throw "Tailscale chưa sẵn sàng (trạng thái: $($status.BackendState))." }
           $dns = "$($status.Self.DNSName)".TrimEnd('.')
+
+          # Action luôn bật --accept-routes. Chế độ cách ly thì tắt lại ngay: runner
+          # không được đi qua subnet router vào mạng nhà / văn phòng của bạn.
+          if ($env:ISOLATE -eq 'true') {
+            & $tsExe set --accept-routes=false
+            if ($LASTEXITCODE) { throw 'Không tắt được accept-routes ở chế độ cách ly, dừng để đảm bảo an toàn.' }
+          }
 
           # Công cụ / script ở trên có thể đã đổi firewall: áp lại rồi mới mở RDP
           Set-NetFirewallProfile -Profile Domain, Public, Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow -NotifyOnListen False
